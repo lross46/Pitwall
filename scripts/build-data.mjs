@@ -576,10 +576,10 @@ const FE_SESSION = { fp1: "free-practice-1", fp2: "free-practice-2", fp3: "free-
 // so the times on each official race page win. Those pages render the schedule in GMT
 // ("27 Nov Practice 11:00 - 11:45"); a session still shown as TBC becomes a date-only entry.
 const TRACK_ALIAS = { doha: ["lusail"], miami: ["miami-gardens"], catalunya: ["barcelona"] };
-const FS_LABEL = { practice: "Practice", qualifying: "Qualifying", "sprint race": "Sprint", "feature race": "Feature race" };
+const FS_LABEL = { practice: "Practice", qualifying: "Qualifying", "sprint qualifying": "Sprint qualifying", "sprint race": "Sprint", sprint: "Sprint", "feature race": "Feature race", race: "Race" };
 function parseFiaSchedule(html, year) {
   const text = html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;|&#160;/g, " ").replace(/\s+/g, " ");
-  const re = /\b(\d{1,2}) ?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* ?(?:Chequered Flag ?)?(Practice|Qualifying|Sprint Race|Feature Race)(?: (\d)(?=\s))? ?(?:(TBC)|(\d{1,2}):(\d{2}))/gi;
+  const re = /\b(\d{1,2}) ?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* ?(?:Chequered Flag ?)?(Practice|Sprint Qualifying|Qualifying|Sprint Race|Sprint|Feature Race|Race)(?: (\d)(?=\s))? ?(?:(TBC)|(\d{1,2}):(\d{2}))/gi;
   const out = [], seen = new Set();
   for (const m of text.matchAll(re)) {
     const base = FS_LABEL[m[3].toLowerCase()], n = (m[4] || "").trim();
@@ -589,9 +589,24 @@ function parseFiaSchedule(html, year) {
     const mo = MONTHS[m[2].slice(0, 3).toLowerCase()], d = +m[1];
     const tbc = !!m[5];
     const start = new Date(Date.UTC(year, mo, d, tbc ? 12 : +m[6], tbc ? 0 : +m[7]));
-    out.push({ label: tbc ? `${label} (time TBC)` : label, start: start.toISOString(), race: /Sprint|Feature/.test(base), ...(tbc ? { allDay: true } : {}) });
+    out.push({ label: tbc ? `${label} (time TBC)` : label, start: start.toISOString(), race: /^(Sprint|Feature race|Race)$/.test(base), ...(tbc ? { allDay: true } : {}) });
   }
   return out;
+}
+// Replace an event's feed sessions with official ones if they fall in the same weekend.
+// Results links on matching sessions are kept.
+function applyOfficial(id, ev, sessions, rename = {}) {
+  const feed = ev.sessions.map((s) => Date.parse(s.start)), lo = Math.min(...feed) - 3 * 864e5, hi = Math.max(...feed) + 3 * 864e5;
+  if (sessions.length < 3 || sessions.some((s) => Date.parse(s.start) < lo || Date.parse(s.start) > hi)) return false;
+  for (const s of sessions) {
+    if (rename[s.label]) s.label = rename[s.label];
+    const old = ev.sessions.find((f) => f.label === s.label.replace(/ \(time TBC\)$/, ""));
+    if (old?.url) s.url = old.url;
+  }
+  const changed = sessions.filter((s) => !ev.sessions.some((f) => f.label === s.label && f.start === s.start)).length;
+  if (changed) console.log(`     ${id}: ${ev.name} official times differ from feed in ${changed} session(s)`);
+  ev.sessions = sessions.sort((a, b) => a.start.localeCompare(b.start));
+  return true;
 }
 async function officialTimes(id, evs) {
   let fixed = 0;
@@ -600,18 +615,27 @@ async function officialTimes(id, evs) {
     let sessions;
     try { sessions = parseFiaSchedule(await getText(ev.url), ev.season); }
     catch (e) { console.log(`     ${id}: ${ev.name} page failed (${e.message}), keeping feed times`); continue; }
-    // Sanity check: the official sessions must fall in the same weekend as the feed's.
-    const feed = ev.sessions.map((s) => Date.parse(s.start)), lo = Math.min(...feed) - 3 * 864e5, hi = Math.max(...feed) + 3 * 864e5;
-    if (sessions.length < 3 || sessions.some((s) => Date.parse(s.start) < lo || Date.parse(s.start) > hi)) {
-      console.log(`     ${id}: ${ev.name} schedule not usable (${sessions.length} sessions), keeping feed times`);
-      continue;
-    }
-    const changed = sessions.filter((s) => !ev.sessions.some((f) => f.label === s.label && f.start === s.start)).length;
-    if (changed) console.log(`     ${id}: ${ev.name} official times differ from feed in ${changed} session(s)`);
-    ev.sessions = sessions.sort((a, b) => a.start.localeCompare(b.start));
-    fixed++;
+    if (applyOfficial(id, ev, sessions)) fixed++;
+    else console.log(`     ${id}: ${ev.name} schedule not usable (${sessions.length} sessions), keeping feed times`);
   }
   console.log(`     ${id}: official times used for ${fixed}/${evs.length} rounds`);
+}
+// F1: formula1.com race pages use the same schedule layout (GMT). The season page lists
+// highlight cards before the full list, so each page is matched to a round by its dates.
+async function f1OfficialTimes(evs, y) {
+  let links = [];
+  try { links = [...new Set([...(await getText(`https://www.formula1.com/en/racing/${y}`)).matchAll(new RegExp(`/en/racing/${y}/[a-z0-9-]+`, "g"))].map((m) => m[0]))].filter((l) => !/testing/.test(l)); }
+  catch (e) { console.log(`     f1: season page failed (${e.message}), keeping feed times`); return; }
+  const done = new Set();
+  for (const l of links) {
+    let sessions;
+    try { sessions = parseFiaSchedule(await getText(`https://www.formula1.com${l}`), y); } catch { continue; }
+    if (!sessions.length) continue;
+    const ev = evs.find((e) => !done.has(e) && applyOfficial("f1", e, sessions, { Race: "Grand Prix" }));
+    if (ev) done.add(ev);
+    else console.log(`     f1: ${l} matched no round (${sessions.length} sessions)`);
+  }
+  console.log(`     f1: official times used for ${done.size}/${evs.length} rounds (${y})`);
 }
 
 async function withResults(id, events) {
@@ -627,6 +651,7 @@ async function withResults(id, events) {
         ev.url = `${base}/race-result`;
         for (const s of ev.sessions) if (F1_SESSION[s.key]) s.url = `${base}/${F1_SESSION[s.key]}`;
       });
+      await f1OfficialTimes(evs, y);
     } else if (id === "f2" || id === "f3") {
       const host = id === "f2" ? "https://www.fiaformula2.com" : "https://www.fiaformula3.com";
       const links = await roundLinks(`${host}/Calendar`, new RegExp(`/en/racing/${y}/[a-z0-9-]+`, "g"));
