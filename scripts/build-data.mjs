@@ -594,7 +594,18 @@ async function formulaE() {
       events.push({ name: `${place} E-Prix`, place, round: +h[1], season: year, url: `https://www.fiaformulae.com/en/${slug}`, sessions });
     }
   }
-  console.log(`     fe: ${slugs.length} round pages on the official calendar, ${events.length} rounds parsed`);
+  // Rounds without their own page yet: take the date from the calendar card ("R05 Sanya 03 April 2027").
+  const calText = strip(cal.replace(/<script[\s\S]*?<\/script>/gi, " "));
+  let dateOnly = 0;
+  for (const m of calText.matchAll(new RegExp(`\\bR(\\d{1,2}) ([A-Z][^0-9]{1,40}?) (\\d{1,2}) (${FULL_MONTHS}) (\\d{4})`, "g"))) {
+    const round = +m[1], year = +m[5];
+    if (events.some((e) => e.round === round && e.season === year)) continue;
+    const place = m[2].trim();
+    events.push({ name: `${place} E-Prix`, place, round, season: year, sessions: [{ label: "Race (time TBC)", start: new Date(Date.UTC(year, FULL_MONTHS.split("|").indexOf(m[4]), +m[3], 12)).toISOString(), race: true, allDay: true }] });
+    dateOnly++;
+  }
+  events.sort((a, b) => a.sessions[0].start.localeCompare(b.sessions[0].start));
+  console.log(`     fe: ${slugs.length} round pages on the official calendar, ${events.length - dateOnly} rounds with timetables, ${dateOnly} date-only`);
   if (!events.length) throw new Error("no Formula E rounds parsed from the official site");
   return events;
 }
