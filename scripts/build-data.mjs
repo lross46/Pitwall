@@ -563,6 +563,48 @@ async function roundLinks(url, re) {
 }
 const F1_SESSION = { fp1: "practice/1", fp2: "practice/2", fp3: "practice/3", qualifying: "qualifying", sprintQualifying: "sprint-qualifying", sprint: "sprint-results", gp: "race-result" };
 const FE_SESSION = { fp1: "free-practice-1", fp2: "free-practice-2", fp3: "free-practice-3", qualifying: "qualifying", race: "race", race1: "race", race2: "race" };
+// The community feed often carries placeholder times for F2/F3 until it is corrected by hand,
+// so the times on each official race page win. Those pages render the schedule in GMT
+// ("27 Nov Practice 11:00 - 11:45"); a session still shown as TBC becomes a date-only entry.
+const TRACK_ALIAS = { doha: ["lusail"], miami: ["miami-gardens"], catalunya: ["barcelona"] };
+const FS_LABEL = { practice: "Practice", qualifying: "Qualifying", "sprint race": "Sprint", "feature race": "Feature race" };
+function parseFiaSchedule(html, year) {
+  const text = html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;|&#160;/g, " ").replace(/\s+/g, " ");
+  const re = /\b(\d{1,2}) ?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* ?(?:Chequered Flag ?)?(Practice|Qualifying|Sprint Race|Feature Race)(?: (\d)(?=\s))? ?(?:(TBC)|(\d{1,2}):(\d{2}))/gi;
+  const out = [], seen = new Set();
+  for (const m of text.matchAll(re)) {
+    const base = FS_LABEL[m[3].toLowerCase()], n = (m[4] || "").trim();
+    const label = n ? `${base} ${n}` : base;
+    if (seen.has(label)) continue; // a page can repeat the schedule (e.g. desktop and mobile)
+    seen.add(label);
+    const mo = MONTHS[m[2].slice(0, 3).toLowerCase()], d = +m[1];
+    const tbc = !!m[5];
+    const start = new Date(Date.UTC(year, mo, d, tbc ? 12 : +m[6], tbc ? 0 : +m[7]));
+    out.push({ label: tbc ? `${label} (time TBC)` : label, start: start.toISOString(), race: /Sprint|Feature/.test(base), ...(tbc ? { allDay: true } : {}) });
+  }
+  return out;
+}
+async function officialTimes(id, evs) {
+  let fixed = 0;
+  for (const ev of evs) {
+    if (!ev.url) { console.log(`     ${id}: no official page for ${ev.name}, keeping feed times`); continue; }
+    let sessions;
+    try { sessions = parseFiaSchedule(await getText(ev.url), ev.season); }
+    catch (e) { console.log(`     ${id}: ${ev.name} page failed (${e.message}), keeping feed times`); continue; }
+    // Sanity check: the official sessions must fall in the same weekend as the feed's.
+    const feed = ev.sessions.map((s) => Date.parse(s.start)), lo = Math.min(...feed) - 3 * 864e5, hi = Math.max(...feed) + 3 * 864e5;
+    if (sessions.length < 3 || sessions.some((s) => Date.parse(s.start) < lo || Date.parse(s.start) > hi)) {
+      console.log(`     ${id}: ${ev.name} schedule not usable (${sessions.length} sessions), keeping feed times`);
+      continue;
+    }
+    const changed = sessions.filter((s) => !ev.sessions.some((f) => f.label === s.label && f.start === s.start)).length;
+    if (changed) console.log(`     ${id}: ${ev.name} official times differ from feed in ${changed} session(s)`);
+    ev.sessions = sessions.sort((a, b) => a.start.localeCompare(b.start));
+    fixed++;
+  }
+  console.log(`     ${id}: official times used for ${fixed}/${evs.length} rounds`);
+}
+
 async function withResults(id, events) {
   for (const y of YEARS) {
     const evs = events.filter((e) => e.season === y);
@@ -583,9 +625,11 @@ async function withResults(id, events) {
       const slug = (t) => String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
       for (const l of links) {
         const sl = l.split("/").pop();
-        const ev = evs.find((e) => [e.place, e.name.replace(/\s+round$/i, "")].some((t) => slug(t) === sl));
+        const names = (e) => [e.place, e.name.replace(/\s+round$/i, ""), ...(TRACK_ALIAS[slug(e.place)] || [])];
+        const ev = evs.find((e) => names(e).some((t) => slug(t) === sl));
         if (ev) ev.url = host + l;
       }
+      await officialTimes(id, evs);
     } else if (id === "fe") {
       const links = await roundLinks("https://www.fiaformulae.com/en/results", /results-and-standings\?season=\d+&(?:amp;)?round=\d+-[a-z0-9-]+/g);
       const seasons = links.map((l) => +l.match(/season=(\d+)/)[1]);
