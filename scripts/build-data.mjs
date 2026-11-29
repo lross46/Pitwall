@@ -246,13 +246,15 @@ function zonedToUtc(y, mo, d, h, mi, tz) {
 }
 
 // ---- Indy NXT official site (server-rendered weekend schedule on each event page)
-async function indynxt() {
+// INDYCAR-run sites (indynxt.com, indycar.com): each event page has a day-by-day table with ET times.
+async function indyPages(host, seriesRe, label) {
   const events = [];
   for (const y of YEARS) {
     let html;
-    try { html = await getText(`https://www.indynxt.com/schedule?year=${y}`); } catch (e) { if (y === YEARS[0]) throw e; continue; }
+    try { html = await getText(`https://www.${host}/schedule?year=${y}`); } catch (e) { if (y === YEARS[0]) throw e; continue; }
     // The site links past events as http:// and upcoming ones as https:// (seen Nov 2026), so accept both and fetch over https.
-    const urls = [...new Set([...html.matchAll(new RegExp(`https?://www\\.indynxt\\.com/Schedule/${y}/[A-Za-z0-9-]+`, "g"))].map((m) => m[0].replace(/^http:/, "https:")))];
+    // Links may be absolute or relative.
+    const urls = [...new Set([...html.matchAll(new RegExp(`(?:https?://www\\.${host.replace(".", "\\.")})?/Schedule/${y}/[A-Za-z0-9-]+`, "gi"))].map((m) => `https://www.${host}` + m[0].replace(/^https?:\/\/[^/]+/, "")))];
     let round = 0;
     for (const url of urls) {
       round++;
@@ -268,16 +270,16 @@ async function indynxt() {
         if (!day || day.mon == null) continue;
         const tm = chunk.match(/class="schedule-time">\s*(\d{1,2}):(\d{2})\s*([AP]M)\s*ET/i);
         const desc = strip((chunk.match(/class="schedule-description">([\s\S]*?)<\/div>/) || [])[1] || "");
-        if (!tm || !/indy\s*nxt/i.test(desc)) continue;
+        if (!tm || !seriesRe.test(desc)) continue;
         let hh = +tm[1] % 12; if (/pm/i.test(tm[3])) hh += 12;
-        const label = desc.replace(/^INDY NXT\s*-\s*/i, "").trim();
+        const label = desc.replace(new RegExp(`^${seriesRe.source}\\s*-\\s*`, "i"), "").trim();
         sessions.push({ label, start: zonedToUtc(y, day.mon, day.d, hh, +tm[2], "America/New_York").toISOString(), race: /^race/i.test(label) });
       }
       if (!sessions.length) continue;
-      events.push({ name: name.replace(/\s*-\s*INDY NXT.*$/i, "").trim(), place: "", round, season: y, url, sessions });
+      events.push({ name: name.replace(/\s*-\s*(INDY NXT|NTT INDYCAR).*$/i, "").trim(), place: "", round, season: y, url, sessions });
     }
   }
-  if (!events.length) throw new Error("no Indy NXT events parsed");
+  if (!events.length) throw new Error(`no ${label} events parsed`);
   return events;
 }
 
@@ -564,6 +566,39 @@ async function withFallback(primary, fallback) {
   return out;
 }
 
+// ---- Formula E official site: the calendar links each round's page; its schedule table is in track time.
+const FE_TZ = { mexicocity: "America/Mexico_City", austin: "America/Chicago", miami: "America/New_York", "sao-paulo": "America/Sao_Paulo",
+  sanya: "Asia/Shanghai", jeddah: "Asia/Riyadh", diriyah: "Asia/Riyadh", monaco: "Europe/Monaco", berlin: "Europe/Berlin", "great-britain": "Europe/London",
+  london: "Europe/London", netherlands: "Europe/Amsterdam", madrid: "Europe/Madrid", shanghai: "Asia/Shanghai", tokyo: "Asia/Tokyo", jakarta: "Asia/Jakarta" };
+const FULL_MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December";
+async function formulaE() {
+  const cal = await getText("https://www.fiaformulae.com/en/calendar");
+  const slugs = [...new Set([...cal.matchAll(/href="(?:https:\/\/www\.fiaformulae\.com)?\/en\/([a-z-]+)"/g)].map((m) => m[1]))].filter((x) => FE_TZ[x]);
+  const events = [];
+  for (const slug of slugs) {
+    let text;
+    try { text = strip((await getText(`https://www.fiaformulae.com/en/${slug}`)).replace(/<script[\s\S]*?<\/script>/gi, " ")); } catch { continue; }
+    const place = { mexicocity: "Mexico City", "sao-paulo": "São Paulo" }[slug] || slug.split("-").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+    // One page can hold two rounds (double-header): "Round 12 29 May 2027 ... Round 13 30 May 2027 ..."
+    for (const part of text.split(new RegExp(`(?=Round \\d+ \\d{1,2} (?:${FULL_MONTHS}) \\d{4})`))) {
+      const h = part.match(new RegExp(`^Round (\\d+) (\\d{1,2}) (${FULL_MONTHS}) (\\d{4})`));
+      if (!h) continue;
+      const year = +h[4], raceMon = FULL_MONTHS.split("|").indexOf(h[3]);
+      const sessions = [];
+      for (const m of part.matchAll(/\b((?:Free )?Practice \d|Shakedown|Qualifying|Race)\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\w*\s+(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\w*\s+(\d{1,2}):(\d{2})/g)) {
+        const mon = MONTHS[m[3].toLowerCase()], y = mon > raceMon + 6 ? year - 1 : year; // Dec practice for a Jan race
+        if (sessions.some((x) => x.label === m[1])) continue;
+        sessions.push({ label: m[1], start: zonedToUtc(y, mon, +m[2], +m[4], +m[5], FE_TZ[slug]).toISOString(), race: m[1] === "Race" });
+      }
+      if (!sessions.length) sessions.push({ label: "Race (time TBC)", start: new Date(Date.UTC(year, raceMon, +h[2], 12)).toISOString(), race: true, allDay: true });
+      events.push({ name: `${place} E-Prix`, place, round: +h[1], season: year, url: `https://www.fiaformulae.com/en/${slug}`, sessions });
+    }
+  }
+  console.log(`     fe: ${slugs.length} round pages on the official calendar, ${events.length} rounds parsed`);
+  if (!events.length) throw new Error("no Formula E rounds parsed from the official site");
+  return events;
+}
+
 // ---- Official results pages for series whose schedule comes from sportstimes.
 // Each listing page links rounds in calendar order, so link N belongs to round N.
 async function roundLinks(url, re) {
@@ -672,7 +707,9 @@ async function withResults(id, events) {
         const m = l.replace("&amp;", "&").match(/season=(\d+)&round=(\d+)-/);
         if (!m || +m[1] !== cur) continue;
         const ev = evs.find((e) => e.round === +m[2]);
-        if (!ev) continue;
+        // Round numbers repeat across seasons, so the link's city must match the event too.
+        const city = (l.match(/round=\d+-([a-z0-9]+)/) || [])[1] || "";
+        if (!ev || !(ev.place + " " + ev.name).toLowerCase().replace(/[^a-z0-9]/g, "").includes(city)) continue;
         ev.url = `https://www.fiaformulae.com/en/${l.replace("&amp;", "&")}`;
         for (const s of ev.sessions) if (FE_SESSION[s.key]) s.url = `${ev.url}&session=${FE_SESSION[s.key]}`;
       }
@@ -699,13 +736,13 @@ const SOURCES = {
   moto3: () => dorna("MT3"),
   wec: () => aco("https://www.fiawec.com"),
   gtwce: () => sro("https://www.gt-world-challenge-europe.com"),
-  indycar: async () => withResults("indycar", await sportstimes("indycar")),
-  fe: async () => withResults("fe", await sportstimes("fe")),
+  indycar: () => withFallback(() => indyPages("indycar.com", /NTT INDYCAR SERIES/i, "IndyCar"), () => sportstimes("indycar")),
+  fe: () => withFallback(formulaE, async () => withResults("fe", await sportstimes("fe"))),
   "f1-academy": async () => withResults("f1-academy", await sportstimes("f1-academy")),
   nascar: () => nascar("series_1"),
   "nascar-oreilly": () => nascar("series_2"),
   elms: () => aco("https://www.europeanlemansseries.com"),
-  indynxt: () => indynxt(),
+  indynxt: () => indyPages("indynxt.com", /INDY\s*NXT(?: by Firestone)?/i, "Indy NXT"),
   supercars: () => supercars(),
   wrc: () => wrc(),
   wsbk: () => withFallback(wsbk, () => wiki((y) => `${y} Superbike World Championship`)),
@@ -726,6 +763,11 @@ let failures = 0;
 for (const [id, fn] of Object.entries(SOURCES)) {
   try {
     const events = await fn();
+    // Official calendars drop last season when they switch to the next one; keep the already-published past rounds.
+    const days = events.flatMap((e) => e.sessions.map((x) => Date.parse(x.start)));
+    const kept = (previous[id]?.events || []).filter((e) => e.sessions.every((x) => Date.parse(x.start) < now.getTime())
+      && !e.sessions.some((x) => days.some((d) => Math.abs(d - Date.parse(x.start)) < 3 * 864e5)));
+    if (kept.length) { console.log(`     ${id}: kept ${kept.length} past events from last published data`); events.unshift(...kept); events.sort((a, b) => a.sessions[0].start.localeCompare(b.sessions[0].start)); }
     series[id] = { updated: now.toISOString(), events };
     const linked = events.filter((e) => e.url).length, sLinked = events.reduce((n, e) => n + e.sessions.filter((s) => s.url).length, 0);
     console.log(`ok   ${id}: ${events.length} events, ${events.reduce((n, e) => n + e.sessions.length, 0)} sessions, results links: ${linked} events/${sLinked} sessions`);
