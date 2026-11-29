@@ -158,6 +158,15 @@ async function aco(base) {
         .filter((s) => s.start && s.label)
         .sort((a, b) => a.start.localeCompare(b.start));
       if (!sessions.length) continue;
+      // Before the timetable is out, the site gives several sessions the same midnight (Paris) start.
+      // Show those as date-only instead of a made-up 23:00/00:00 time.
+      const parisMidnight = (t) => /^00:00/.test(new Date(t).toLocaleTimeString("en-GB", { timeZone: "Europe/Paris", hourCycle: "h23" }));
+      const tbc = new Set(sessions.filter((s) => parisMidnight(s.start) && sessions.filter((o) => o.start === s.start).length > 1));
+      for (const s of tbc) {
+        s.start = `${new Date(s.start).toLocaleDateString("en-CA", { timeZone: "Europe/Paris" })}T12:00:00.000Z`;
+        s.allDay = true;
+        s.label += " (time TBC)";
+      }
       events.push({ name, place: ev.location?.name || "", round, season: +(slug.match(/(20\d\d)$/) || [])[1] || y, url: `${base}/en/race/${slug}`, sessions });
     }
   }
