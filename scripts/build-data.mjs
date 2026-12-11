@@ -771,6 +771,9 @@ if (PREVIOUS_URL) {
 
 const series = {};
 let failures = 0;
+// Sites known to refuse automated requests (HTTP 403). A block there is only a warning
+// (no failure email) as long as last published data can be kept.
+const BLOCK_IS_WARNING = new Set(["supercars"]);
 for (const [id, fn] of Object.entries(SOURCES)) {
   try {
     const events = await fn();
@@ -787,7 +790,9 @@ for (const [id, fn] of Object.entries(SOURCES)) {
     const next = events.find((e) => e.sessions.some((s) => s.start > now.toISOString()));
     if (next) console.log(`       next: ${next.name} (${next.place}) · ${next.sessions.map((s) => `${s.label}${s.race ? "*" : ""} ${s.start.slice(5, 16)}`).join(" | ")}`);
   } catch (e) {
-    failures++;
+    const blocked = BLOCK_IS_WARNING.has(id) && /^403 /.test(e.message) && previous[id];
+    if (blocked) console.log(`::warning::${id} site blocked the refresh (403); showing last published data`);
+    else failures++;
     if (previous[id]) {
       series[id] = { ...previous[id], stale: true };
       console.log(`keep ${id}: ${e.message} (using last published data)`);
